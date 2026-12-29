@@ -1,0 +1,92 @@
+#pragma once
+
+#include <KParts/ReadOnlyPart>
+#include <KPluginFactory>
+#include <QList>
+#include <QMetaObject>
+#include <QPointer>
+#include <QUrl>
+
+class QProcess;
+class QTcpSocket;
+class QTimer;
+class QWebSocket;
+class QWebEngineView;
+
+namespace KTextEditor
+{
+class Document;
+class MovingRange;
+class View;
+}
+
+/**
+ * KParts read-only part that shows a live Typst preview inside Kate's
+ * Document Preview pane.
+ *
+ * It starts (or reuses) `tinymist preview --no-open <file>` on the default
+ * tinymist preview address http://127.0.0.1:23625/ and embeds that page in a
+ * QWebEngineView. The preview page refreshes itself whenever the .typ file is
+ * saved, so no further editor integration is needed.
+ */
+class TypstPreviewPart : public KParts::ReadOnlyPart
+{
+    Q_OBJECT
+
+public:
+    TypstPreviewPart(QWidget *parentWidget, QObject *parent, const KPluginMetaData &data, const QVariantList &args);
+    ~TypstPreviewPart() override;
+
+public Q_SLOTS:
+    bool openUrl(const QUrl &url) override;
+    bool closeUrl() override;
+
+private:
+    void probeServer(int generation, int attempt);
+    void stopOwnedProcess();
+    void startServer(const QString &file);
+    void writePidFile(qint64 pid);
+    void removePidFileIfOwned(qint64 pid);
+
+    // Scroll sync with the editor (tinymist preview control-plane WebSocket).
+    void ensureWebSocket();
+    void handleControlMessage(const QString &message);
+    void setupEditorSync();
+    void detachEditorSync();
+    void attachView(KTextEditor::View *view);
+    void schedulePanelSync(int line, int column);
+    void sendPanelScroll(int line, int column);
+    void sendCurrentCursor();
+    void editorScrollTo(const QString &filepath, int line, int column);
+    void highlightSyncPosition(KTextEditor::View *view, int line);
+    void clearSyncHighlight();
+
+    static QString runBasePath();
+    static QString pidFilePath();
+    static QString logFilePath();
+    static QString previewUrl();
+    static QString commandLineOf(qint64 pid);
+    static bool isTinymistPreview(qint64 pid);
+    static QString resolveRealFile(const QString &file);
+
+    QWebEngineView *m_view = nullptr;
+    QProcess *m_process = nullptr;
+    qint64 m_ownedPid = 0; // pid of the server started by this part (0 if none)
+    QString m_currentFile; // file passed to openUrl (may be Kate's preview temp copy)
+    QString m_serverFile;  // file the preview server compiles (the real document when known)
+    int m_generation = 0;  // bumped on every openUrl to invalidate stale probes
+
+    QWebSocket *m_ws = nullptr;
+    QTimer *m_syncTimer = nullptr;     // debounces editor -> preview scroll requests
+    QTimer *m_wsRetryTimer = nullptr;  // reconnects the control-plane socket
+    int m_pendingLine = -1;
+    int m_pendingColumn = -1;
+    QPointer<KTextEditor::Document> m_editorDoc;
+    QList<QMetaObject::Connection> m_editorConnections;
+    bool m_suppressPanelSync = false;
+
+    // Temporary highlight shown at a position synced from a preview click.
+    KTextEditor::MovingRange *m_syncHighlight = nullptr;
+    QPointer<KTextEditor::Document> m_syncHighlightDoc;
+    int m_syncHighlightGeneration = 0;
+};

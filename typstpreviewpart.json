@@ -1,0 +1,22 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Yuduo"
+            }
+        ],
+        "Description": "Live Typst preview in the Document Preview pane, powered by tinymist",
+        "Icon": "text-x-generic",
+        "Id": "typstpreviewpart",
+        "InitialPreference": 100,
+        "License": "MIT",
+        "MimeTypes": [
+            "text/vnd.typst"
+        ],
+        "Name": "Typst Preview",
+        "ServiceTypes": [
+            "KParts/ReadOnlyPart"
+        ],
+        "Version": "1.0"
+    }
+}
