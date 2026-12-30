@@ -164,6 +164,28 @@ QWebEngineScript makeScrollGuardScript()
 )JS"));
     return scrollGuard;
 }
+
+// Tinymist's preview replaces its whole SVG on every compile. Let Chromium
+// skip layout/paint for off-screen pages so an edit only repaints the visible
+// pages instead of the entire document.
+QWebEngineScript makePreviewStyleScript()
+{
+    QWebEngineScript style;
+    style.setName(QStringLiteral("typst-preview-page-style"));
+    style.setInjectionPoint(QWebEngineScript::DocumentReady);
+    style.setWorldId(QWebEngineScript::MainWorld);
+    style.setRunsOnSubFrames(false);
+    style.setSourceCode(QStringLiteral(R"JS(
+(function () {
+  if (document.getElementById('typst-preview-page-style')) { return; }
+  var style = document.createElement('style');
+  style.id = 'typst-preview-page-style';
+  style.textContent = '.typst-page { content-visibility: auto; }';
+  (document.head || document.documentElement).appendChild(style);
+})();
+)JS"));
+    return style;
+}
 }
 
 TypstPreviewPart::TypstPreviewPart(QWidget *parentWidget, QObject *parent, const KPluginMetaData &data, const QVariantList &args)
@@ -258,6 +280,9 @@ bool TypstPreviewPart::openUrl(const QUrl &url)
     ensureWebSocket();
     if (m_view->page()->scripts().find(QStringLiteral("typst-preview-scroll-guard")).isEmpty()) {
         m_view->page()->scripts().insert(makeScrollGuardScript());
+    }
+    if (m_view->page()->scripts().find(QStringLiteral("typst-preview-page-style")).isEmpty()) {
+        m_view->page()->scripts().insert(makePreviewStyleScript());
     }
     probeServer(m_generation, 0);
     return true;
@@ -534,22 +559,15 @@ void TypstPreviewPart::handleControlMessage(const QString &message)
             editorScrollTo(o.value(QStringLiteral("filepath")).toString(), start.at(0).toInt(), start.at(1).toInt());
         }
     } else if (event == QLatin1String("compileStatus")) {
-        const QString kind = o.value(QStringLiteral("kind")).toString();
-        if (kind == QLatin1String("CompileSuccess") && !m_serverFile.isEmpty()) {
-            // A full re-render can reset the preview scroll position; nudge it
-            // back to the editor cursor once the new frame has been applied.
-            QTimer::singleShot(300, this, [this]() { sendCurrentCursor(); });
-        }
+        // The scroll guard keeps the preview position stable across renders,
+        // so no extra cursor resend is needed after every compile.
+        Q_UNUSED(o);
     } else if (event == QLatin1String("syncEditorChanges")) {
         // The standalone preview server asks for unsaved in-memory buffers
         // when the editor connects. Send every modified open document so
         // tinymist shadows the disk files with the current Kate buffers.
         m_memoryFilesSynced = true;
         m_shadowPaths.clear();
-        m_pendingMemoryDocs.clear();
-        if (m_memoryTimer) {
-            m_memoryTimer->stop();
-        }
         QJsonObject files;
         const auto docs = openDocuments();
         for (KTextEditor::Document *d : docs) {
@@ -579,20 +597,10 @@ void TypstPreviewPart::resetMemorySyncState()
 {
     m_memoryFilesSynced = false;
     m_shadowPaths.clear();
-    m_pendingMemoryDocs.clear();
-    if (m_memoryTimer) {
-        m_memoryTimer->stop();
-    }
 }
 
 void TypstPreviewPart::setupMemorySync()
 {
-    if (!m_memoryTimer) {
-        m_memoryTimer = new QTimer(this);
-        m_memoryTimer->setSingleShot(true);
-        m_memoryTimer->setInterval(120);
-        connect(m_memoryTimer, &QTimer::timeout, this, &TypstPreviewPart::flushMemoryUpdates);
-    }
     auto *editor = KTextEditor::Editor::instance();
     auto *app = editor ? editor->application() : nullptr;
     if (app && !m_memoryAppConnected) {
@@ -672,12 +680,7 @@ void TypstPreviewPart::attachMemoryDocument(KTextEditor::Document *doc)
     });
     connect(doc, &KTextEditor::Document::modifiedChanged, this, [this](KTextEditor::Document *d) {
         const QString path = memoryPathForDocument(d);
-        if (path.isEmpty()) {
-            return;
-        }
-        if (d->isModified()) {
-            scheduleMemoryUpdate(path, d);
-        } else {
+        if (!path.isEmpty() && !d->isModified()) {
             removeMemoryFile(path);
         }
     });
@@ -704,50 +707,25 @@ void TypstPreviewPart::scheduleMemoryUpdate(const QString &path, KTextEditor::Do
     if (path.isEmpty() || !doc) {
         return;
     }
-    m_pendingMemoryDocs.insert(path, doc);
-    if (m_memoryTimer) {
-        m_memoryTimer->start();
-    }
-}
-
-void TypstPreviewPart::flushMemoryUpdates()
-{
-    if (m_pendingMemoryDocs.isEmpty()) {
-        return;
-    }
     if (!m_ws || m_ws->state() != QAbstractSocket::ConnectedState || !m_memoryFilesSynced) {
         // syncEditorChanges will include the current dirty buffers once the
         // control-plane connection is established.
         return;
     }
-    QJsonObject files;
-    QStringList removes;
-    const auto pending = m_pendingMemoryDocs;
-    m_pendingMemoryDocs.clear();
-    for (auto it = pending.constBegin(); it != pending.constEnd(); ++it) {
-        const QString path = it.key();
-        KTextEditor::Document *doc = it.value();
-        if (doc && doc->isModified()) {
-            files.insert(path, doc->text());
-            m_shadowPaths.insert(path);
-        } else if (m_shadowPaths.contains(path)) {
-            removes.append(path);
-        }
+    if (!doc->isModified()) {
+        removeMemoryFile(path);
+        return;
     }
-    for (const QString &path : std::as_const(removes)) {
-        m_shadowPaths.remove(path);
-    }
-    if (!files.isEmpty()) {
-        const QJsonObject message{
-            {QStringLiteral("event"), QStringLiteral("updateMemoryFiles")},
-            {QStringLiteral("files"), files},
-        };
-        dbg("sync: send updateMemoryFiles (%d files)", int(files.size()));
-        m_ws->sendTextMessage(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
-    }
-    if (!removes.isEmpty()) {
-        sendRemoveMemoryFiles(removes);
-    }
+    const QJsonObject files{
+        {path, doc->text()},
+    };
+    m_shadowPaths.insert(path);
+    const QJsonObject message{
+        {QStringLiteral("event"), QStringLiteral("updateMemoryFiles")},
+        {QStringLiteral("files"), files},
+    };
+    dbg("sync: send updateMemoryFiles (%d files)", int(files.size()));
+    m_ws->sendTextMessage(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
 }
 
 void TypstPreviewPart::removeMemoryFile(const QString &path)
@@ -755,7 +733,6 @@ void TypstPreviewPart::removeMemoryFile(const QString &path)
     if (path.isEmpty()) {
         return;
     }
-    m_pendingMemoryDocs.remove(path);
     if (!m_shadowPaths.contains(path)) {
         return;
     }

@@ -70,7 +70,6 @@ private:
     QList<KTextEditor::Document *> openDocuments() const;
     QString memoryPathForDocument(KTextEditor::Document *doc) const;
     void scheduleMemoryUpdate(const QString &path, KTextEditor::Document *doc);
-    void flushMemoryUpdates();
     void removeMemoryFile(const QString &path);
     void sendRemoveMemoryFiles(const QStringList &paths);
     void resetMemorySyncState();
@@ -105,10 +104,8 @@ private:
     int m_syncHighlightGeneration = 0;
 
     // Unsaved-buffer sync: paths currently shadowed in tinymist's VFS.
-    QTimer *m_memoryTimer = nullptr;
     bool m_memoryFilesSynced = false; // syncEditorChanges was handled on the current connection
     bool m_memoryAppConnected = false;
     QSet<QString> m_shadowPaths;
-    QHash<QString, QPointer<KTextEditor::Document>> m_pendingMemoryDocs;
     QSet<KTextEditor::Document *> m_memoryAttachedDocs;
 };

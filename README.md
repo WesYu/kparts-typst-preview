@@ -120,11 +120,16 @@ When Kate previews a `.typ` document, the part:
   frame.
 - **Unsaved-buffer sync**: when the control-plane connection receives
   `syncEditorChanges`, the part replies with `syncMemoryFiles` containing every
-  modified open local document. `Document::textChanged` schedules a 120 ms
-  debounced `updateMemoryFiles` with the current buffer text. Saving, closing,
-  or reverting a document to unmodified sends `removeMemoryFiles`, letting
-  tinymist's file watcher follow the on-disk file again. An empty
+  modified open local document. `Document::textChanged` sends an
+  `updateMemoryFiles` message immediately with the current buffer text. Saving,
+  closing, or reverting a document to unmodified sends `removeMemoryFiles`,
+  letting tinymist's file watcher follow the on-disk file again. An empty
   `syncMemoryFiles` reply is skipped to avoid an extra recompile on connect.
+- **Page paint containment**: the part injects a small style rule,
+  `.typst-page { content-visibility: auto; }`, so Chromium skips layout and
+  painting for pages outside the viewport. Without it, every SVG update in a
+  long document repaints the whole document and adds ~100 ms of visible
+  latency.
 
 ## Uninstall
 
