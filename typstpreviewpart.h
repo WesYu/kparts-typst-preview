@@ -2,9 +2,11 @@
 
 #include <KParts/ReadOnlyPart>
 #include <KPluginFactory>
+#include <QHash>
 #include <QList>
 #include <QMetaObject>
 #include <QPointer>
+#include <QSet>
 #include <QUrl>
 
 class QProcess;
@@ -26,8 +28,9 @@ class View;
  *
  * It starts (or reuses) `tinymist preview --no-open <file>` on the default
  * tinymist preview address http://127.0.0.1:23625/ and embeds that page in a
- * QWebEngineView. The preview page refreshes itself whenever the .typ file is
- * saved, so no further editor integration is needed.
+ * QWebEngineView. Unsaved Kate buffers are synced to tinymist as memory files
+ * through the control-plane WebSocket, and scroll position is kept in sync
+ * with the editor.
  */
 class TypstPreviewPart : public KParts::ReadOnlyPart
 {
@@ -61,6 +64,17 @@ private:
     void highlightSyncPosition(KTextEditor::View *view, int line);
     void clearSyncHighlight();
 
+    // Unsaved-buffer sync (tinymist memory files).
+    void setupMemorySync();
+    void attachMemoryDocument(KTextEditor::Document *doc);
+    QList<KTextEditor::Document *> openDocuments() const;
+    QString memoryPathForDocument(KTextEditor::Document *doc) const;
+    void scheduleMemoryUpdate(const QString &path, KTextEditor::Document *doc);
+    void flushMemoryUpdates();
+    void removeMemoryFile(const QString &path);
+    void sendRemoveMemoryFiles(const QStringList &paths);
+    void resetMemorySyncState();
+
     static QString runBasePath();
     static QString pidFilePath();
     static QString logFilePath();
@@ -89,4 +103,12 @@ private:
     KTextEditor::MovingRange *m_syncHighlight = nullptr;
     QPointer<KTextEditor::Document> m_syncHighlightDoc;
     int m_syncHighlightGeneration = 0;
+
+    // Unsaved-buffer sync: paths currently shadowed in tinymist's VFS.
+    QTimer *m_memoryTimer = nullptr;
+    bool m_memoryFilesSynced = false; // syncEditorChanges was handled on the current connection
+    bool m_memoryAppConnected = false;
+    QSet<QString> m_shadowPaths;
+    QHash<QString, QPointer<KTextEditor::Document>> m_pendingMemoryDocs;
+    QSet<KTextEditor::Document *> m_memoryAttachedDocs;
 };

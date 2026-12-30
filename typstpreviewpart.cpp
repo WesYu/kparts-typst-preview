@@ -7,6 +7,9 @@
 #include <QApplication>
 #include <QColor>
 #include <QHostAddress>
+#include <QHash>
+#include <QSet>
+#include <QStringList>
 #include <QTime>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -249,7 +252,9 @@ bool TypstPreviewPart::openUrl(const QUrl &url)
         startServer(serverFile);
     }
     m_serverFile = serverFile;
+    resetMemorySyncState();
     setupEditorSync();
+    setupMemorySync();
     ensureWebSocket();
     if (m_view->page()->scripts().find(QStringLiteral("typst-preview-scroll-guard")).isEmpty()) {
         m_view->page()->scripts().insert(makeScrollGuardScript());
@@ -492,6 +497,7 @@ void TypstPreviewPart::ensureWebSocket()
         m_ws = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
         connect(m_ws, &QWebSocket::connected, this, [this]() {
             dbg("sync: control websocket connected");
+            resetMemorySyncState();
             // (Re)sync the preview to the editor's current cursor.
             QTimer::singleShot(100, this, [this]() {
                 sendCurrentCursor();
@@ -500,6 +506,7 @@ void TypstPreviewPart::ensureWebSocket()
         connect(m_ws, &QWebSocket::textMessageReceived, this, &TypstPreviewPart::handleControlMessage);
         connect(m_ws, &QWebSocket::disconnected, this, [this]() {
             dbg("sync: control websocket disconnected");
+            resetMemorySyncState();
         });
         connect(m_ws, &QWebSocket::errorOccurred, this, [](QAbstractSocket::SocketError) {
             dbg("sync: control websocket error");
@@ -534,11 +541,243 @@ void TypstPreviewPart::handleControlMessage(const QString &message)
             QTimer::singleShot(300, this, [this]() { sendCurrentCursor(); });
         }
     } else if (event == QLatin1String("syncEditorChanges")) {
-        // The preview server asks for unsaved in-memory buffers. We compile
-        // the saved files from disk, so there is nothing to send: replying with
-        // an empty file set would force an extra recompile on every connect.
-        Q_UNUSED(o);
+        // The standalone preview server asks for unsaved in-memory buffers
+        // when the editor connects. Send every modified open document so
+        // tinymist shadows the disk files with the current Kate buffers.
+        m_memoryFilesSynced = true;
+        m_shadowPaths.clear();
+        m_pendingMemoryDocs.clear();
+        if (m_memoryTimer) {
+            m_memoryTimer->stop();
+        }
+        QJsonObject files;
+        const auto docs = openDocuments();
+        for (KTextEditor::Document *d : docs) {
+            if (!d || !d->isModified()) {
+                continue;
+            }
+            const QString path = memoryPathForDocument(d);
+            if (!path.isEmpty()) {
+                files.insert(path, d->text());
+            }
+        }
+        if (!files.isEmpty()) {
+            for (auto it = files.constBegin(); it != files.constEnd(); ++it) {
+                m_shadowPaths.insert(it.key());
+            }
+            const QJsonObject reply{
+                {QStringLiteral("event"), QStringLiteral("syncMemoryFiles")},
+                {QStringLiteral("files"), files},
+            };
+            dbg("sync: send syncMemoryFiles (%d files)", int(files.size()));
+            m_ws->sendTextMessage(QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact)));
+        }
     }
+}
+
+void TypstPreviewPart::resetMemorySyncState()
+{
+    m_memoryFilesSynced = false;
+    m_shadowPaths.clear();
+    m_pendingMemoryDocs.clear();
+    if (m_memoryTimer) {
+        m_memoryTimer->stop();
+    }
+}
+
+void TypstPreviewPart::setupMemorySync()
+{
+    if (!m_memoryTimer) {
+        m_memoryTimer = new QTimer(this);
+        m_memoryTimer->setSingleShot(true);
+        m_memoryTimer->setInterval(120);
+        connect(m_memoryTimer, &QTimer::timeout, this, &TypstPreviewPart::flushMemoryUpdates);
+    }
+    auto *editor = KTextEditor::Editor::instance();
+    auto *app = editor ? editor->application() : nullptr;
+    if (app && !m_memoryAppConnected) {
+        m_memoryAppConnected = true;
+        connect(app, &KTextEditor::Application::documentCreated, this,
+                [this](KTextEditor::Document *d) {
+                    attachMemoryDocument(d);
+                });
+        connect(app, &KTextEditor::Application::documentWillBeDeleted, this,
+                [this](KTextEditor::Document *d) {
+                    removeMemoryFile(memoryPathForDocument(d));
+                });
+    }
+    const auto docs = openDocuments();
+    for (KTextEditor::Document *d : docs) {
+        attachMemoryDocument(d);
+    }
+}
+
+QList<KTextEditor::Document *> TypstPreviewPart::openDocuments() const
+{
+    QList<KTextEditor::Document *> docs;
+    auto add = [&docs](KTextEditor::Document *d) {
+        if (d && !docs.contains(d)) {
+            docs.append(d);
+        }
+    };
+    auto *editor = KTextEditor::Editor::instance();
+    auto *app = editor ? editor->application() : nullptr;
+    if (app) {
+        const auto list = app->documents();
+        for (KTextEditor::Document *d : list) {
+            add(d);
+        }
+    }
+    // Fallback for hosts that don't expose all documents via
+    // KTextEditor::Application (and for test harnesses).
+    const auto widgets = QApplication::allWidgets();
+    for (QWidget *w : widgets) {
+        if (auto *v = qobject_cast<KTextEditor::View *>(w)) {
+            add(v->document());
+        }
+    }
+    return docs;
+}
+
+QString TypstPreviewPart::memoryPathForDocument(KTextEditor::Document *doc) const
+{
+    if (!doc) {
+        return {};
+    }
+    const QUrl u = doc->url();
+    if (!u.isLocalFile()) {
+        return {};
+    }
+    const QString local = u.toLocalFile();
+    if (local.isEmpty()) {
+        return {};
+    }
+    if (m_editorDoc && doc == m_editorDoc && !m_serverFile.isEmpty()) {
+        return m_serverFile;
+    }
+    return QFileInfo(local).absoluteFilePath();
+}
+
+void TypstPreviewPart::attachMemoryDocument(KTextEditor::Document *doc)
+{
+    if (!doc || m_memoryAttachedDocs.contains(doc)) {
+        return;
+    }
+    m_memoryAttachedDocs.insert(doc);
+    connect(doc, &KTextEditor::Document::textChanged, this, [this](KTextEditor::Document *d) {
+        const QString path = memoryPathForDocument(d);
+        if (!path.isEmpty()) {
+            scheduleMemoryUpdate(path, d);
+        }
+    });
+    connect(doc, &KTextEditor::Document::modifiedChanged, this, [this](KTextEditor::Document *d) {
+        const QString path = memoryPathForDocument(d);
+        if (path.isEmpty()) {
+            return;
+        }
+        if (d->isModified()) {
+            scheduleMemoryUpdate(path, d);
+        } else {
+            removeMemoryFile(path);
+        }
+    });
+    connect(doc, &KTextEditor::Document::documentSavedOrUploaded, this,
+            [this](KTextEditor::Document *d, bool) {
+                const QString path = memoryPathForDocument(d);
+                if (!path.isEmpty()) {
+                    removeMemoryFile(path);
+                }
+            });
+    connect(doc, &KTextEditor::Document::aboutToClose, this, [this](KTextEditor::Document *d) {
+        const QString path = memoryPathForDocument(d);
+        if (!path.isEmpty()) {
+            removeMemoryFile(path);
+        }
+    });
+    connect(doc, &QObject::destroyed, this, [this, doc]() {
+        m_memoryAttachedDocs.remove(doc);
+    });
+}
+
+void TypstPreviewPart::scheduleMemoryUpdate(const QString &path, KTextEditor::Document *doc)
+{
+    if (path.isEmpty() || !doc) {
+        return;
+    }
+    m_pendingMemoryDocs.insert(path, doc);
+    if (m_memoryTimer) {
+        m_memoryTimer->start();
+    }
+}
+
+void TypstPreviewPart::flushMemoryUpdates()
+{
+    if (m_pendingMemoryDocs.isEmpty()) {
+        return;
+    }
+    if (!m_ws || m_ws->state() != QAbstractSocket::ConnectedState || !m_memoryFilesSynced) {
+        // syncEditorChanges will include the current dirty buffers once the
+        // control-plane connection is established.
+        return;
+    }
+    QJsonObject files;
+    QStringList removes;
+    const auto pending = m_pendingMemoryDocs;
+    m_pendingMemoryDocs.clear();
+    for (auto it = pending.constBegin(); it != pending.constEnd(); ++it) {
+        const QString path = it.key();
+        KTextEditor::Document *doc = it.value();
+        if (doc && doc->isModified()) {
+            files.insert(path, doc->text());
+            m_shadowPaths.insert(path);
+        } else if (m_shadowPaths.contains(path)) {
+            removes.append(path);
+        }
+    }
+    for (const QString &path : std::as_const(removes)) {
+        m_shadowPaths.remove(path);
+    }
+    if (!files.isEmpty()) {
+        const QJsonObject message{
+            {QStringLiteral("event"), QStringLiteral("updateMemoryFiles")},
+            {QStringLiteral("files"), files},
+        };
+        dbg("sync: send updateMemoryFiles (%d files)", int(files.size()));
+        m_ws->sendTextMessage(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
+    }
+    if (!removes.isEmpty()) {
+        sendRemoveMemoryFiles(removes);
+    }
+}
+
+void TypstPreviewPart::removeMemoryFile(const QString &path)
+{
+    if (path.isEmpty()) {
+        return;
+    }
+    m_pendingMemoryDocs.remove(path);
+    if (!m_shadowPaths.contains(path)) {
+        return;
+    }
+    m_shadowPaths.remove(path);
+    sendRemoveMemoryFiles(QStringList{path});
+}
+
+void TypstPreviewPart::sendRemoveMemoryFiles(const QStringList &paths)
+{
+    if (paths.isEmpty() || !m_ws || m_ws->state() != QAbstractSocket::ConnectedState || !m_memoryFilesSynced) {
+        return;
+    }
+    QJsonArray files;
+    for (const QString &path : paths) {
+        files.append(path);
+    }
+    const QJsonObject message{
+        {QStringLiteral("event"), QStringLiteral("removeMemoryFiles")},
+        {QStringLiteral("files"), files},
+    };
+    dbg("sync: send removeMemoryFiles (%d files)", int(paths.size()));
+    m_ws->sendTextMessage(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
 }
 
 void TypstPreviewPart::detachEditorSync()

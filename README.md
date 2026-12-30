@@ -15,6 +15,9 @@ Tested with Kate / KF6 on Fedora Linux 45, with tinymist 0.15.14.
   `image("fig/plot.svg")` resolve.
 - Starts or reuses a `tinymist preview --no-open` server on tinymist's default
   address (`127.0.0.1:23625` data plane, `127.0.0.1:23626` control plane).
+- **Live unsaved updates**: modified Kate buffers are synced to tinymist's
+  in-memory VFS, so the preview updates as you type without saving. Saving or
+  closing a document removes its shadow so disk changes take over again.
 - **Editor → preview sync**: clicking or moving the cursor in the editor jumps
   the preview to the corresponding rendered position. Plain wheel scrolling in
   the editor does not move the preview.
@@ -70,9 +73,9 @@ and set the preview type to **Typst Preview**.
 
 ## Usage notes
 
-- The part compiles the files saved on disk, matching tinymist's standalone
-  preview. Save your file in Kate to trigger a recompile; unsaved edits are not
-  sent to tinymist.
+- Unsaved edits to open Kate documents are sent to tinymist as memory files
+  and render live. External tools reading the file from disk still see the last
+  saved version until you save.
 - The PID file `/tmp/kate-typst-preview-<uid>.pid` and log
   `/tmp/kate-typst-preview-<uid>.log` track the preview server. A server
   started by the part is stopped when the part is destroyed (for example when
@@ -114,9 +117,14 @@ When Kate previews a `.typ` document, the part:
   frontend's scroll-driven re-render until the user interacts
   (wheel/mouse/touch/key).
 - `panelScrollTo` messages make tinymist's render actor produce an incremental
-  frame; the part does not answer the initial `syncEditorChanges` request
-  because it compiles saved files from disk and an empty `syncMemoryFiles`
-  reply would trigger an extra recompile.
+  frame.
+- **Unsaved-buffer sync**: when the control-plane connection receives
+  `syncEditorChanges`, the part replies with `syncMemoryFiles` containing every
+  modified open local document. `Document::textChanged` schedules a 120 ms
+  debounced `updateMemoryFiles` with the current buffer text. Saving, closing,
+  or reverting a document to unmodified sends `removeMemoryFiles`, letting
+  tinymist's file watcher follow the on-disk file again. An empty
+  `syncMemoryFiles` reply is skipped to avoid an extra recompile on connect.
 
 ## Uninstall
 
