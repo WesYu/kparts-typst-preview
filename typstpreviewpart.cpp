@@ -2,12 +2,17 @@
 
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QApplication>
 #include <QColor>
 #include <QHostAddress>
 #include <QHash>
+#include <QLabel>
+#include <QPixmap>
+#include <QQuickWidget>
+#include <QResizeEvent>
 #include <QSet>
 #include <QStringList>
 #include <QTime>
@@ -188,13 +193,69 @@ QWebEngineScript makePreviewStyleScript()
 }
 }
 
+class PreviewWebView : public QWebEngineView
+{
+public:
+    using QWebEngineView::QWebEngineView;
+
+protected:
+    void hideEvent(QHideEvent *event) override
+    {
+        QWebEngineView::hideEvent(event);
+        // Kate hides the whole preview pane when its toolview is closed.
+        // Keep the page itself visible so Chromium does not suspend rendering
+        // and can deliver a fresh frame sooner when the pane is reopened.
+        if (QWebEnginePage *p = page()) {
+            p->setVisible(true);
+        }
+    }
+};
+
 TypstPreviewPart::TypstPreviewPart(QWidget *parentWidget, QObject *parent, const KPluginMetaData &data, const QVariantList &args)
     : KParts::ReadOnlyPart(parent, data)
 {
     Q_UNUSED(args);
 
-    m_view = new QWebEngineView(parentWidget);
+    m_view = new PreviewWebView(parentWidget);
     m_view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_view->installEventFilter(this);
+
+    // Chromium shows its grey page background for a moment while it resumes
+    // painting after the pane is reopened. Keep the last painted frame in a
+    // lightweight overlay until a fresh frame has actually been rendered.
+    m_snapshot = new QLabel(m_view);
+    m_snapshot->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_snapshot->setScaledContents(true);
+    m_snapshot->hide();
+
+    m_framePollTimer = new QTimer(this);
+    m_framePollTimer->setInterval(10);
+    connect(m_framePollTimer, &QTimer::timeout, this, [this]() {
+        if (!m_view || !m_view->page() || !m_snapshot || !m_snapshot->isVisible()) {
+            m_framePollTimer->stop();
+            return;
+        }
+        m_view->page()->runJavaScript(QStringLiteral("window.__typstFrame === 1 ? 1 : 0"), [this](const QVariant &result) {
+            if (!m_framePollTimer || !m_framePollTimer->isActive() || result.toInt() != 1) {
+                return;
+            }
+            m_framePollTimer->stop();
+            ensureQuickWidgetHook();
+            if (m_quickWidget) {
+                m_newFrameReady = true;
+                m_quickWidget->update();
+            } else {
+                hideSnapshotOverlay();
+            }
+        });
+    });
+
+    m_overlayFallbackTimer = new QTimer(this);
+    m_overlayFallbackTimer->setSingleShot(true);
+    connect(m_overlayFallbackTimer, &QTimer::timeout, this, [this]() {
+        hideSnapshotOverlay();
+    });
+
     setWidget(m_view);
 
     // Debounced editor -> preview scroll sync.
@@ -219,6 +280,7 @@ TypstPreviewPart::TypstPreviewPart(QWidget *parentWidget, QObject *parent, const
     // Once a page/reload has finished rendering, bring the preview to the
     // editor's cursor position.
     connect(m_view, &QWebEngineView::loadFinished, this, [this](bool ok) {
+        m_pageReady = ok;
         if (ok) {
             QTimer::singleShot(400, this, [this]() {
                 sendCurrentCursor();
@@ -232,6 +294,149 @@ TypstPreviewPart::~TypstPreviewPart()
     ++m_generation;
     detachEditorSync();
     stopOwnedProcess();
+}
+
+void TypstPreviewPart::ensureQuickWidgetHook()
+{
+    if (!m_view) {
+        return;
+    }
+    QQuickWidget *qw = m_view->findChild<QQuickWidget *>();
+    if (qw && qw != m_quickWidget) {
+        m_quickWidget = qw;
+        qw->installEventFilter(this);
+    }
+}
+
+void TypstPreviewPart::hideSnapshotOverlay()
+{
+    if (m_framePollTimer) {
+        m_framePollTimer->stop();
+    }
+    if (m_overlayFallbackTimer) {
+        m_overlayFallbackTimer->stop();
+    }
+    if (m_view && m_view->page() && m_pageReady && !m_currentFile.isEmpty()) {
+        m_view->page()->runJavaScript(QStringLiteral("window.__typstStop = true;"));
+    }
+    if (m_snapshot) {
+        m_snapshot->hide();
+    }
+    m_newFrameReady = false;
+}
+
+bool TypstPreviewPart::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_quickWidget && event->type() == QEvent::Paint) {
+        if (m_newFrameReady && m_snapshot && m_snapshot->isVisible()) {
+            m_newFrameReady = false;
+            QTimer::singleShot(0, this, [this]() {
+                hideSnapshotOverlay();
+            });
+        }
+    }
+    if (watched == m_view) {
+        if (event->type() == QEvent::Show) {
+            ensureQuickWidgetHook();
+            scheduleViewShownRefresh();
+        } else if (event->type() == QEvent::Resize) {
+            ensureQuickWidgetHook();
+            const auto *re = static_cast<QResizeEvent *>(event);
+            if (re->size().width() <= 1 || re->size().height() <= 1) {
+                m_viewCollapsed = true;
+            } else {
+                if (m_snapshot) {
+                    m_snapshot->setGeometry(m_view->rect());
+                }
+                if (m_viewCollapsed) {
+                    m_viewCollapsed = false;
+                    scheduleViewShownRefresh();
+                }
+            }
+        } else if (event->type() == QEvent::Hide) {
+            ensureQuickWidgetHook();
+            m_viewCollapsed = true;
+            hideSnapshotOverlay();
+            if (m_snapshot && m_pageReady && !m_currentFile.isEmpty()
+                && m_view->url() == QUrl(previewUrl())) {
+                QPixmap shot = m_view->grab();
+                if (!shot.isNull()) {
+                    m_snapshot->setPixmap(shot);
+                    m_snapshot->setGeometry(m_view->rect());
+                    m_snapshot->show();
+                    m_snapshot->raise();
+                }
+            }
+        }
+    }
+    return KParts::ReadOnlyPart::eventFilter(watched, event);
+}
+
+void TypstPreviewPart::scheduleViewShownRefresh()
+{
+    if (m_viewShownPending) {
+        return;
+    }
+    m_viewShownPending = true;
+    QTimer::singleShot(0, this, [this]() {
+        m_viewShownPending = false;
+        handleViewShown();
+    });
+}
+
+void TypstPreviewPart::handleViewShown()
+{
+    ensureQuickWidgetHook();
+    if (!m_view || !m_view->isVisible() || !m_pageReady || m_currentFile.isEmpty()) {
+        hideSnapshotOverlay();
+        return;
+    }
+    if (m_view->url() != QUrl(previewUrl())) {
+        hideSnapshotOverlay();
+        return;
+    }
+    // Kate collapses the Document Preview toolview by hiding/resizing its
+    // container. That can leave QtWebEngine's page marked as hidden, in which
+    // case Chromium stops painting (the pane shows only the page background).
+    // Restore the page state explicitly and trigger a repaint.
+    // Keep the preview's current scroll offset; do not resync it to the editor
+    // cursor here. Only reload if the rendered document disappeared.
+    QWebEnginePage *page = m_view->page();
+    if (!page->isVisible()) {
+        page->setVisible(true);
+    }
+    if (page->lifecycleState() != QWebEnginePage::LifecycleState::Active) {
+        page->setLifecycleState(QWebEnginePage::LifecycleState::Active);
+    }
+    m_view->update();
+    if (m_snapshot && m_snapshot->isVisible()) {
+        m_newFrameReady = false;
+        // Wait until the preview layout has settled across two animation
+        // frames; Chromium briefly lays out the pages differently right after
+        // the view becomes visible, which would otherwise show a vertical jump.
+        page->runJavaScript(QStringLiteral(
+            "window.__typstFrame = 0; window.__typstStable = 0; window.__typstLastH = -1; window.__typstStop = false; "
+            "(function check() { requestAnimationFrame(function () { "
+            "if (window.__typstStop) { return; } "
+            "var m = document.getElementById('typst-container-main'); "
+            "var h = m ? m.scrollHeight : -1; "
+            "if (h > 0 && h === window.__typstLastH) { window.__typstStable++; } "
+            "else { window.__typstLastH = h; window.__typstStable = 0; } "
+            "if (window.__typstStable >= 2) { window.__typstFrame = 1; } "
+            "requestAnimationFrame(check); }); })();"));
+        m_framePollTimer->start();
+        m_overlayFallbackTimer->start(1000);
+    }
+    page->runJavaScript(QStringLiteral("(function () { var a = document.getElementById('typst-app'); return (a && a.firstElementChild) ? 'ok' : 'empty'; })()"),
+                        [this](const QVariant &result) {
+                            if (result.toString() == QLatin1String("empty")) {
+                                // The page lost its rendered document while hidden;
+                                // reload it and let loadFinished resync the cursor.
+                                hideSnapshotOverlay();
+                                m_pageReady = false;
+                                m_view->load(QUrl(previewUrl()));
+                            }
+                        });
 }
 
 bool TypstPreviewPart::openUrl(const QUrl &url)
@@ -309,6 +514,8 @@ void TypstPreviewPart::probeServer(int generation, int attempt)
             return;
         }
         ensureWebSocket();
+        hideSnapshotOverlay();
+        m_pageReady = false;
         m_view->load(QUrl(previewUrl()));
     });
     connect(sock, &QTcpSocket::errorOccurred, this, [this, sock, generation, attempt](QAbstractSocket::SocketError) {

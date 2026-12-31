@@ -8,7 +8,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(GNUInstallDirs)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network WebEngineWidgets WebSockets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network WebEngineWidgets WebSockets QuickWidgets)
 
 add_library(typstpreviewpart MODULE
     typstpreviewpart.cpp
@@ -58,6 +58,7 @@ target_link_libraries(typstpreviewpart PRIVATE
     Qt6::Network
     Qt6::WebEngineWidgets
     Qt6::WebSockets
+    Qt6::QuickWidgets
     ${KF6_LINK_LIBRARIES}
 )
 
